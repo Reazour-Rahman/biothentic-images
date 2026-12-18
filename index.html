@@ -71,8 +71,14 @@
   </div>
 
   <div class="card">
-    <div id="drop">এখানে ছবি টেনে আনুন, অথবা ক্লিক করে বাছুন<br><span class="small">(Ctrl+V দিয়ে পেস্টও করা যায়)</span></div>
+    <div id="drop">এখানে ছবি বা পুরো ফোল্ডার টেনে আনুন, অথবা ক্লিক করে বাছুন<br><span class="small">(Ctrl+V দিয়ে পেস্টও করা যায়)</span></div>
     <input id="file" type="file" accept="image/*" multiple hidden>
+    <input id="dir" type="file" webkitdirectory directory multiple hidden>
+    <div class="row">
+      <button class="ghost" id="pickFiles">🖼️ অনেক ছবি বাছুন</button>
+      <button class="ghost" id="pickDir">📁 পুরো ফোল্ডার বাছুন</button>
+      <span class="small" id="progress"></span>
+    </div>
   </div>
 
   <div class="card">
@@ -83,7 +89,7 @@
     <div id="list"><div class="small" style="padding-top:8px">এখনো কিছু আপলোড হয়নি।</div></div>
   </div>
 
-  <p class="small">টিপ: একই নামে আবার আপলোড করলে ফাইল আপডেট হবে, কিন্তু <code>@main</code> লিংক jsDelivr ক্যাশের কারণে পুরনো ছবি দেখাতে পারে। নতুন ছবির জন্য নতুন নাম দিন বা <code>@commit</code> লিংক ব্যবহার করুন।</p>
+  <p class="small">একসাথে যত ছবি দেবেন, সব একটা commit এ যাবে। টিপ: একই নামে আবার আপলোড করলে ফাইল আপডেট হবে, কিন্তু <code>@main</code> লিংক jsDelivr ক্যাশের কারণে পুরনো ছবি দেখাতে পারে। নতুন ছবির জন্য নতুন নাম দিন বা <code>@commit</code> লিংক ব্যবহার করুন।</p>
 </div>
 
 <script>
@@ -117,10 +123,33 @@ $("clear").onclick = () => { $("token").value = ""; save(); alert("টোকে�
 
 const drop = $("drop");
 drop.onclick = () => $("file").click();
-$("file").onchange = e => handle([...e.target.files]);
+$("pickFiles").onclick = () => $("file").click();
+$("pickDir").onclick = () => $("dir").click();
+$("file").onchange = e => { handle([...e.target.files]); e.target.value = ""; };
+$("dir").onchange = e => { handle([...e.target.files]); e.target.value = ""; };
 drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
 drop.ondragleave = () => drop.classList.remove("over");
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); handle([...e.dataTransfer.files]); };
+drop.ondrop = async e => {
+  e.preventDefault(); drop.classList.remove("over");
+  // ফোল্ডার টেনে আনলেও ভেতরের ছবি নেবে
+  const items = [...(e.dataTransfer.items || [])].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (items.length) {
+    const out = [];
+    const walk = entry => new Promise(res => {
+      if (entry.isFile) entry.file(f => { out.push(f); res(); }, () => res());
+      else if (entry.isDirectory) {
+        const r = entry.createReader(); const all = [];
+        const read = () => r.readEntries(async ents => {
+          if (!ents.length) { for (const en of all) await walk(en); res(); }
+          else { all.push(...ents); read(); }
+        }, () => res());
+        read();
+      } else res();
+    });
+    for (const it of items) await walk(it);
+    handle(out);
+  } else handle([...e.dataTransfer.files]);
+};
 document.addEventListener("paste", e => {
   const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith("image/"));
   if (files.length) handle(files);
@@ -128,7 +157,7 @@ document.addEventListener("paste", e => {
 
 function slug(name) {
   return name.toLowerCase().replace(/\.[^.]+$/, "")
-    .replace(/[^a-z0-9\u0980-\u09FF_-]+/g, "-").replace(/^-+|-+$/g, "") || "image";
+    .replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "image";
 }
 
 async function convert(file) {
@@ -158,14 +187,18 @@ function addRow(file) {
   if (!links.length && $("list").querySelector(".small")) $("list").innerHTML = "";
   const el = document.createElement("div");
   el.className = "item";
-  el.innerHTML = `<img><div class="meta"><div class="name"></div><div class="status">প্রসেস হচ্ছে…</div><div class="link"></div></div><button class="ghost" disabled>কপি</button>`;
+  el.innerHTML = `<img><div class="meta"><div class="name"></div><div class="status">অপেক্ষায়…</div><div class="link"></div></div><button class="ghost" disabled>কপি</button>`;
   el.querySelector("img").src = URL.createObjectURL(file);
   el.querySelector(".name").textContent = file.name;
   $("list").prepend(el);
   return el;
 }
 
+let busy = false;
 async function handle(files) {
+  files = files.filter(f => f.type.startsWith("image/"));
+  if (!files.length) return;
+  if (busy) { alert("আগের আপলোড শেষ হোক, তারপর আবার দিন"); return; }
   save();
   const owner = $("owner").value.trim(), repo = $("repo").value.trim();
   const branch = $("branch").value.trim() || "main";
@@ -173,45 +206,91 @@ async function handle(files) {
   const token = $("token").value.trim();
   if (!owner || !repo || !token) { alert("ইউজারনেম, রিপো আর টোকেন দিন"); return; }
 
-  for (const file of files.filter(f => f.type.startsWith("image/"))) {
-    const row = addRow(file);
-    const st = row.querySelector(".status");
-    try {
-      const { blob, ext } = await convert(file);
-      let base = slug(file.name);
-      if ($("unique").checked) base += "-" + Math.random().toString(36).slice(2, 7);
-      const path = (folder ? folder + "/" : "") + base + "." + ext;
-      const api = `https://api.github.com/repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}`;
-      const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" };
+  busy = true;
+  const prog = $("progress");
+  const H = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "Content-Type": "application/json" };
+  const base = `https://api.github.com/repos/${owner}/${repo}`;
+  const gh = async (path, opt = {}) => {
+    const r = await fetch(base + path, { headers: H, ...opt });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { const err = new Error(d.message || ("HTTP " + r.status)); err.status = r.status; throw err; }
+    return d;
+  };
 
-      // একই নামে ফাইল থাকলে তার sha লাগবে (আপডেটের জন্য)
-      let sha;
-      const head = await fetch(api + "?ref=" + encodeURIComponent(branch), { headers });
-      if (head.ok) sha = (await head.json()).sha;
+  const jobs = files.map(f => ({ file: f, row: addRow(f) }));
+  const used = new Set();
+  let done = 0;
+  const setStatus = (j, t, cls = "") => { const s = j.row.querySelector(".status"); s.textContent = t; s.className = "status " + cls; };
 
-      st.textContent = `আপলোড হচ্ছে… (${(blob.size/1024).toFixed(0)} KB)`;
-      const res = await fetch(api, {
-        method: "PUT", headers,
-        body: JSON.stringify({ message: `upload ${path}`, content: await toBase64(blob), branch, ...(sha ? { sha } : {}) })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || res.status);
+  try {
+    // ১) প্রতিটা ছবি কনভার্ট করে blob হিসেবে GitHub-এ পাঠানো (একসাথে ৪টা করে)
+    let i = 0;
+    const worker = async () => {
+      while (i < jobs.length) {
+        const j = jobs[i++];
+        try {
+          setStatus(j, "প্রসেস হচ্ছে…");
+          const { blob, ext } = await convert(j.file);
+          let name = slug(j.file.name);
+          if ($("unique").checked) name += "-" + Math.random().toString(36).slice(2, 7);
+          let path = (folder ? folder + "/" : "") + name + "." + ext, n = 2;
+          while (used.has(path)) path = (folder ? folder + "/" : "") + name + "-" + (n++) + "." + ext;
+          used.add(path);
+          j.path = path; j.size = blob.size;
+          setStatus(j, `আপলোড হচ্ছে… (${(blob.size/1024).toFixed(0)} KB)`);
+          const b = await gh("/git/blobs", { method: "POST", body: JSON.stringify({ content: await toBase64(blob), encoding: "base64" }) });
+          j.sha = b.sha;
+          setStatus(j, "commit এর অপেক্ষায়…");
+        } catch (e) { j.error = e.message; setStatus(j, "সমস্যা: " + e.message, "err"); }
+        done++; prog.textContent = `${done}/${jobs.length} প্রসেস হয়েছে`;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, jobs.length) }, worker));
 
-      const ref = $("linkType").value === "sha" ? data.commit.sha : branch;
-      const url = `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${ref}/${path}`;
+    const ok = jobs.filter(j => j.sha);
+    if (!ok.length) throw new Error("কোনো ছবি আপলোড হয়নি");
+
+    // ২) সব ছবি মিলিয়ে একটাই commit
+    prog.textContent = "commit হচ্ছে…";
+    let commitSha;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const ref = await gh(`/git/ref/heads/${encodeURIComponent(branch)}`);
+      const parent = ref.object.sha;
+      const pc = await gh(`/git/commits/${parent}`);
+      const tree = await gh("/git/trees", { method: "POST", body: JSON.stringify({
+        base_tree: pc.tree.sha,
+        tree: ok.map(j => ({ path: j.path, mode: "100644", type: "blob", sha: j.sha }))
+      })});
+      const c = await gh("/git/commits", { method: "POST", body: JSON.stringify({
+        message: ok.length === 1 ? `upload ${ok[0].path}` : `upload ${ok.length} images`,
+        tree: tree.sha, parents: [parent]
+      })});
+      try {
+        await gh(`/git/refs/heads/${encodeURIComponent(branch)}`, { method: "PATCH", body: JSON.stringify({ sha: c.sha }) });
+        commitSha = c.sha; break;
+      } catch (e) { if (e.status !== 422 || attempt === 2) throw e; }
+    }
+
+    // ৩) লিংক দেখানো
+    const refName = $("linkType").value === "sha" ? commitSha : branch;
+    for (const j of ok) {
+      const url = `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${refName}/${j.path}`;
       links.push(url);
-      st.textContent = (sha ? "আপডেট হয়েছে ✅ " : "আপলোড হয়েছে ✅ ") + `(${(blob.size/1024).toFixed(0)} KB)`;
-      st.className = "status ok";
-      row.querySelector(".link").innerHTML = `<a href="${url}" target="_blank" rel="noopener">${url}</a>`;
-      const btn = row.querySelector("button");
+      setStatus(j, `আপলোড হয়েছে ✅ (${(j.size/1024).toFixed(0)} KB)`, "ok");
+      j.row.querySelector(".link").innerHTML = `<a href="${url}" target="_blank" rel="noopener">${url}</a>`;
+      const btn = j.row.querySelector("button");
       btn.disabled = false;
       btn.onclick = () => { navigator.clipboard.writeText(url); btn.textContent = "কপি ✓"; setTimeout(() => btn.textContent = "কপি", 1200); };
-      $("copyAll").disabled = false;
-    } catch (e) {
-      st.textContent = "সমস্যা: " + e.message;
-      st.className = "status err";
     }
-  }
+    $("copyAll").disabled = false;
+    const bad = jobs.length - ok.length;
+    prog.textContent = `✅ ${ok.length}টা আপলোড হয়েছে` + (bad ? `, ❌ ${bad}টা হয়নি` : "");
+  } catch (e) {
+    prog.textContent = "সমস্যা: " + e.message;
+    jobs.filter(j => !j.error && j.sha).forEach(j => setStatus(j, "commit হয়নি: " + e.message, "err"));
+    if (e.status === 401) alert("টোকেন ভুল বা মেয়াদ শেষ। নতুন টোকেন দিন।");
+    else if (e.status === 403 || e.status === 404) alert("টোকেনের অনুমতি নেই। টোকেনে এই রিপো আর Contents: Read and write দেওয়া আছে কিনা দেখুন।");
+  } finally { busy = false; }
 }
 $("copyAll").onclick = () => navigator.clipboard.writeText(links.join("\n"));
 load();
